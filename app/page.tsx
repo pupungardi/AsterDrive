@@ -12,6 +12,7 @@ import {
   X,
   Home,
   FolderPlus,
+  FolderUp,
   UploadCloud,
   FileText,
   LogOut,
@@ -62,8 +63,50 @@ import {
   ChevronLeft,
   Printer
 } from 'lucide-react';
-import { StorageAnalyticsChart, StorageAnalyticsItem } from '@/components/StorageAnalyticsChart';
+import dynamic from 'next/dynamic';
+import type { StorageAnalyticsItem } from '@/components/StorageAnalyticsChart';
+import AuthPortal, { type PortalAuthUser } from '@/components/AuthPortal';
 import { saveFileBlob, getFileBlob, deleteFileBlob } from '@/lib/db';
+import {
+  onAuthStateChanged,
+  signOut,
+  updateProfile,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  computeInitials,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from '@/lib/firebase';
+
+const StorageAnalyticsChart = dynamic(
+  () => import('@/components/StorageAnalyticsChart').then((mod) => mod.StorageAnalyticsChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="bg-[#141824] rounded-3xl shadow-lg border border-[#252d3f] p-6 sm:p-7 min-h-[300px] flex items-center justify-center">
+        <div className="w-10 h-10 rounded-full border-4 border-slate-800 border-t-orange-500 animate-spin" />
+      </div>
+    )
+  }
+);
 
 export interface DriveItem {
   id: string;
@@ -91,27 +134,13 @@ export interface ActivityItem {
   user: string;
 }
 
-const INITIAL_ITEMS: DriveItem[] = [];
+function makeDocId(prefix: string): string {
+  return `${prefix}_${doc(collection(db, 'ids')).id}`;
+}
 
 export default function Page() {
   const [activeTab, setActiveTab] = useState<'mydrive' | 'computers' | 'shared' | 'recent' | 'starred' | 'storage' | 'activity' | 'people' | 'trash' | 'security' | 'feedback'>('mydrive');
-  const [items, setItems] = useState<DriveItem[]>(() => {
-    if (typeof window === 'undefined') return [];
-    try {
-      localStorage.removeItem('asterdrive_items');
-      localStorage.removeItem('asterdrive_items_demo');
-      const savedItems = localStorage.getItem('asterdrive_items_v2');
-      if (savedItems) {
-        const parsed = JSON.parse(savedItems) as DriveItem[];
-        return parsed.filter(
-          (it) => it.id && (it.id.startsWith('file_') || it.id.startsWith('f_'))
-        );
-      }
-    } catch {
-      // ignore
-    }
-    return [];
-  });
+  const [items, setItems] = useState<DriveItem[]>([]);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
   const [currentFolderId, setCurrentFolderId] = useState<string>('root');
   const [folderHistory, setFolderHistory] = useState<{ id: string; name: string }[]>([{ id: 'root', name: 'My Drive' }]);
@@ -123,24 +152,22 @@ export default function Page() {
 
   // Menus & Modals
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [fabOpen, setFabOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'general' | 'storage' | 'notifications' | 'shortcuts'>('general');
-  const [density, setDensity] = useState<'comfortable' | 'compact'>(() => {
-    if (typeof window === 'undefined') return 'comfortable';
-    try {
-      const saved = localStorage.getItem('asterdrive_density');
-      if (saved === 'compact' || saved === 'comfortable') return saved;
-    } catch {
-      // ignore
-    }
-    return 'comfortable';
-  });
+  const [density, setDensity] = useState<'comfortable' | 'compact'>('comfortable');
   const [autoSync, setAutoSync] = useState(true);
   const [offlineAccess, setOfflineAccess] = useState(true);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authSession, setAuthSession] = useState<{ token: string; user: PortalAuthUser } | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [profileNameDraft, setProfileNameDraft] = useState('');
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [previewItem, setPreviewItem] = useState<DriveItem | null>(null);
   const [shareItem, setShareItem] = useState<DriveItem | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -172,30 +199,55 @@ export default function Page() {
   // Sync computers state
   const [syncEnabled, setSyncEnabled] = useState(true);
 
-  // Refs for clicking outside
+  // Refs for clicking outside & file actions
   const newMenuRef = useRef<HTMLDivElement>(null);
+  const fabRef = useRef<HTMLDivElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const isLoadedRef = useRef(false);
+  const localMediaUrlsRef = useRef<Map<string, string>>(new Map());
+
+  // Drag and drop states
+  const [isDragging, setIsDragging] = useState(false);
+  const dragCounterRef = useRef(0);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Save items when updated
+  // Set directory upload attributes once workspace mounts after authentication
   useEffect(() => {
-    try {
-      localStorage.setItem('asterdrive_items_v2', JSON.stringify(items));
-    } catch (e) {
-      console.error('Failed to save items to local storage:', e);
+    if (authSession && folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
     }
-  }, [items]);
+  }, [authSession]);
 
-  // Save density when updated
+  // Load density preference after mounting on client
   useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        const savedDensity = localStorage.getItem('asterdrive_density');
+        if (savedDensity === 'compact' || savedDensity === 'comfortable') {
+          setDensity(savedDensity);
+        }
+      } catch (e) {
+        console.error('Failed to load preferences:', e);
+      } finally {
+        isLoadedRef.current = true;
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // Save density when updated (guarded by isLoadedRef)
+  useEffect(() => {
+    if (!isLoadedRef.current) return;
     try {
       localStorage.setItem('asterdrive_density', density);
     } catch (e) {
@@ -203,11 +255,228 @@ export default function Page() {
     }
   }, [density]);
 
+  // Listen to Firebase Auth state and sync UserProfile doc
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setAuthSession(null);
+        setItems([]);
+        setActivities([]);
+        setCollaborators([]);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!user.emailVerified) {
+        setAuthSession(null);
+        setAuthReady(true);
+        return;
+      }
+
+      const userPath = `users/${user.uid}`;
+      try {
+        const userRef = doc(db, 'users', user.uid);
+        let snap = await getDoc(userRef);
+        const fallbackRaw = (user.displayName || user.email?.split('@')[0] || 'Pengguna')
+          .trim()
+          .slice(0, 80);
+        const safeName = fallbackRaw.length >= 2 ? fallbackRaw : 'Pengguna';
+        const safeEmail = (user.email || 'user@asterdrive.app').trim().slice(0, 254);
+
+        if (!snap.exists()) {
+          await setDoc(userRef, {
+            uid: user.uid,
+            name: safeName,
+            email: safeEmail,
+            plan: 'Pro Plan Account',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          snap = await getDoc(userRef);
+        }
+
+        const profileData = snap.data() as
+          | { name?: string; email?: string; plan?: string; createdAt?: Timestamp }
+          | undefined;
+        const resolvedName = profileData?.name || safeName;
+        const resolvedEmail = profileData?.email || safeEmail;
+        const resolvedPlan = profileData?.plan || 'Pro Plan Account';
+
+        setAuthSession({
+          token: user.uid,
+          user: {
+            id: user.uid,
+            name: resolvedName,
+            email: resolvedEmail,
+            initials: computeInitials(resolvedName),
+            plan: resolvedPlan,
+            createdAt: profileData?.createdAt?.toDate
+              ? profileData.createdAt.toDate().toISOString()
+              : new Date().toISOString(),
+          },
+        });
+        setProfileNameDraft(resolvedName);
+        setAuthNotice(null);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, userPath);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // Live Firestore subscriptions gated strictly on authReady & verified user UID
+  const activeUid = authSession?.user.id ?? null;
+
+  useEffect(() => {
+    if (!authReady || !activeUid) return;
+
+    const itemsPath = `users/${activeUid}/items`;
+    const itemsQuery = query(
+      collection(db, 'users', activeUid, 'items'),
+      where('ownerId', '==', activeUid),
+      limit(200)
+    );
+    const unsubItems = onSnapshot(
+      itemsQuery,
+      (snapshot) => {
+        const loaded = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data() as {
+            id?: string;
+            parentId?: string;
+            name?: string;
+            type?: DriveItem['type'];
+            size?: number;
+            owner?: string;
+            starred?: boolean;
+            trashed?: boolean;
+            source?: 'drive' | 'computer';
+            computerDevice?: string;
+            updatedAt?: Timestamp;
+          };
+          const itemId = d.id || docSnap.id;
+          const localUrl = localMediaUrlsRef.current.get(itemId);
+          const itemType = d.type || 'document';
+          return {
+            id: itemId,
+            parentId: d.parentId || 'root',
+            name: d.name || 'Untitled',
+            type: itemType,
+            size: typeof d.size === 'number' ? d.size : 0,
+            updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : new Date().toISOString(),
+            owner: d.owner || 'Pengguna',
+            starred: Boolean(d.starred),
+            trashed: Boolean(d.trashed),
+            source: d.source || 'drive',
+            computerDevice: d.computerDevice,
+            previewUrl: itemType === 'image' ? localUrl : undefined,
+            videoUrl: itemType === 'video' ? localUrl : undefined,
+            thumbnailUrl: itemType === 'image' ? localUrl : undefined,
+          } satisfies DriveItem;
+        });
+        loaded.sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : -1));
+        setItems(loaded);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, itemsPath);
+      }
+    );
+
+    const activitiesPath = `users/${activeUid}/activities`;
+    const activitiesQuery = query(
+      collection(db, 'users', activeUid, 'activities'),
+      where('ownerId', '==', activeUid),
+      limit(100)
+    );
+    const unsubActivities = onSnapshot(
+      activitiesQuery,
+      (snapshot) => {
+        const rows = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data() as {
+            id?: string;
+            action?: string;
+            item?: string;
+            user?: string;
+            createdAt?: Timestamp;
+          };
+          const createdDate = d.createdAt?.toDate ? d.createdAt.toDate() : new Date();
+          return {
+            sortMs: createdDate.getTime(),
+            entry: {
+              id: d.id || docSnap.id,
+              action: d.action || '',
+              item: d.item || '',
+              time: createdDate.toLocaleString('id-ID', {
+                day: '2-digit',
+                month: 'short',
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+              user: d.user || 'Pengguna',
+            } satisfies ActivityItem,
+          };
+        });
+        rows.sort((a, b) => b.sortMs - a.sortMs);
+        setActivities(rows.map((r) => r.entry));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, activitiesPath);
+      }
+    );
+
+    const collabPath = `users/${activeUid}/collaborators`;
+    const collabQuery = query(
+      collection(db, 'users', activeUid, 'collaborators'),
+      where('ownerId', '==', activeUid),
+      limit(100)
+    );
+    const unsubCollab = onSnapshot(
+      collabQuery,
+      (snapshot) => {
+        const rows = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data() as {
+            id?: string;
+            email?: string;
+            role?: 'Viewer' | 'Editor';
+            createdAt?: Timestamp;
+          };
+          const createdDate = d.createdAt?.toDate ? d.createdAt.toDate() : new Date();
+          return {
+            sortMs: createdDate.getTime(),
+            entry: {
+              id: d.id || docSnap.id,
+              email: d.email || '',
+              role: d.role === 'Editor' ? ('Editor' as const) : ('Viewer' as const),
+              addedAt: createdDate.toISOString(),
+            },
+          };
+        });
+        rows.sort((a, b) => b.sortMs - a.sortMs);
+        setCollaborators(rows.map((r) => r.entry));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, collabPath);
+      }
+    );
+
+    return () => {
+      unsubItems();
+      unsubActivities();
+      unsubCollab();
+    };
+  }, [authReady, activeUid]);
+
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       const target = event.target as Node;
       if (newMenuRef.current && !newMenuRef.current.contains(target)) {
         setNewMenuOpen(false);
+      }
+      if (fabRef.current && !fabRef.current.contains(target)) {
+        setFabOpen(false);
       }
       if (notifRef.current && !notifRef.current.contains(target)) {
         setNotificationsOpen(false);
@@ -304,7 +573,7 @@ export default function Page() {
         return item.source === 'computer';
       }
       if (activeTab === 'shared') {
-        return item.owner !== 'Alex Driver';
+        return item.owner !== (authSession?.user.name || '');
       }
       if (activeTab === 'recent') {
         return true;
@@ -317,7 +586,7 @@ export default function Page() {
       }
       return true;
     });
-  }, [items, activeTab, currentFolderId, searchQuery]);
+  }, [items, activeTab, currentFolderId, searchQuery, authSession]);
 
   // Google Drive file navigation list (excluding folders)
   const previewableFiles = useMemo(() => {
@@ -373,6 +642,10 @@ export default function Page() {
         }
         if (showInviteModal) {
           setShowInviteModal(false);
+          return;
+        }
+        if (fabOpen) {
+          setFabOpen(false);
           return;
         }
         setSettingsMenuOpen(false);
@@ -438,6 +711,7 @@ export default function Page() {
     profileModalOpen,
     shareItem,
     showInviteModal,
+    fabOpen,
     viewMode
   ]);
 
@@ -447,167 +721,483 @@ export default function Page() {
     setNewMenuOpen(false);
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+  const handleFolderUploadClick = () => {
+    folderInputRef.current?.click();
+    setNewMenuOpen(false);
+  };
 
-    Array.from(files).forEach((file) => {
-      const id = 'file_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+  const processFilesWithPaths = async (fileEntries: { file: File; path: string }[]) => {
+    if (!fileEntries || fileEntries.length === 0 || !authSession) return;
+
+    const uid = authSession.user.id;
+    const actorName = authSession.user.name.slice(0, 80) || 'Pengguna';
+    const baseParentId = activeTab === 'computers' ? 'comp_root' : currentFolderId;
+    const folderCache = new Map<string, string>();
+    const newFolders: DriveItem[] = [];
+    const newFiles: DriveItem[] = [];
+
+    // Sort entries so shallower paths are processed first
+    const sortedEntries = [...fileEntries].sort(
+      (a, b) => a.path.split('/').length - b.path.split('/').length
+    );
+
+    sortedEntries.forEach(({ file, path }) => {
+      const cleanPath = path.replace(/^\/+|\/+$/g, '');
+      const parts = cleanPath.split('/').filter(Boolean);
+
+      let targetParentId = baseParentId;
+
+      if (parts.length > 1) {
+        const folderSegments = parts.slice(0, parts.length - 1);
+        let currentPathAccum = '';
+
+        folderSegments.forEach((segment) => {
+          const safeSegment = segment.slice(0, 255) || 'Folder';
+          currentPathAccum = currentPathAccum ? `${currentPathAccum}/${safeSegment}` : safeSegment;
+
+          if (folderCache.has(currentPathAccum)) {
+            targetParentId = folderCache.get(currentPathAccum)!;
+          } else {
+            const existingFolder =
+              items.find(
+                (it) =>
+                  it.type === 'folder' &&
+                  it.parentId === targetParentId &&
+                  it.name === safeSegment &&
+                  !it.trashed
+              ) ||
+              newFolders.find(
+                (it) =>
+                  it.type === 'folder' &&
+                  it.parentId === targetParentId &&
+                  it.name === safeSegment
+              );
+
+            if (existingFolder) {
+              targetParentId = existingFolder.id;
+              folderCache.set(currentPathAccum, existingFolder.id);
+            } else {
+              const newFolderId = makeDocId('f');
+              const createdFolder: DriveItem = {
+                id: newFolderId,
+                parentId: targetParentId,
+                name: safeSegment,
+                type: 'folder',
+                size: 0,
+                updatedAt: new Date().toISOString(),
+                owner: actorName,
+                starred: false,
+                trashed: false,
+                source: activeTab === 'computers' ? 'computer' : 'drive',
+                computerDevice: activeTab === 'computers' ? 'MacBook Pro 16"' : undefined,
+              };
+              newFolders.push(createdFolder);
+              targetParentId = newFolderId;
+              folderCache.set(currentPathAccum, newFolderId);
+            }
+          }
+        });
+      }
+
+      const rawName = parts.length > 0 ? parts[parts.length - 1] : file.name;
+      const fileName = (rawName || 'Untitled').slice(0, 255);
+      const id = makeDocId('file');
       let type: DriveItem['type'] = 'document';
       if (file.type.startsWith('image/')) type = 'image';
       else if (file.type.startsWith('video/')) type = 'video';
-      else if (file.name.endsWith('.xlsx') || file.name.endsWith('.csv')) type = 'spreadsheet';
-      else if (file.name.endsWith('.zip') || file.name.endsWith('.tar') || file.name.endsWith('.gz')) type = 'archive';
+      else if (fileName.endsWith('.xlsx') || fileName.endsWith('.csv')) type = 'spreadsheet';
+      else if (
+        fileName.endsWith('.zip') ||
+        fileName.endsWith('.tar') ||
+        fileName.endsWith('.gz')
+      ) {
+        type = 'archive';
+      }
 
       saveFileBlob(id, file);
 
-      // Instant blob URL for immediate viewing & video playback
       const instantUrl = URL.createObjectURL(file);
+      if (type === 'image' || type === 'video') {
+        localMediaUrlsRef.current.set(id, instantUrl);
+      }
 
-      const newItem: DriveItem = {
+      const newFileItem: DriveItem = {
         id,
-        parentId: activeTab === 'computers' ? 'comp_root' : currentFolderId,
-        name: file.name,
+        parentId: targetParentId,
+        name: fileName,
         type,
-        size: file.size,
+        size: Math.max(0, Math.round(file.size)),
         updatedAt: new Date().toISOString(),
-        owner: 'Alex Driver',
+        owner: actorName,
+        starred: false,
+        trashed: false,
         source: activeTab === 'computers' ? 'computer' : 'drive',
         computerDevice: activeTab === 'computers' ? 'MacBook Pro 16"' : undefined,
         previewUrl: type === 'image' ? instantUrl : undefined,
         videoUrl: type === 'video' ? instantUrl : undefined,
-        thumbnailUrl: type === 'image' ? instantUrl : undefined
+        thumbnailUrl: type === 'image' ? instantUrl : undefined,
       };
 
-      setItems((prev) => [newItem, ...prev]);
-
-      setActivities((prev) => [
-        {
-          id: 'act_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-          action: 'Uploaded file',
-          item: file.name,
-          time: 'Baru saja',
-          user: 'Alex Driver'
-        },
-        ...prev
-      ]);
+      newFiles.push(newFileItem);
     });
 
-    showToast(`Uploaded ${files.length} file(s) to AsterDrive`);
+    const allNewItems = [...newFiles, ...newFolders];
+    const summaryText = (
+      newFolders.length > 0
+        ? `Uploaded ${newFiles.length} file(s) across ${newFolders.length} folder(s)`
+        : `Uploaded ${newFiles.length} file(s) to AsterDrive`
+    ).slice(0, 255);
+
+    const actId = makeDocId('act');
+    const itemsPath = `users/${uid}/items`;
+
+    try {
+      const chunks: DriveItem[][] = [];
+      for (let i = 0; i < allNewItems.length; i += 400) {
+        chunks.push(allNewItems.slice(i, i + 400));
+      }
+
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const batch = writeBatch(db);
+        chunks[idx].forEach((entry) => {
+          const payload: Record<string, unknown> = {
+            id: entry.id,
+            ownerId: uid,
+            parentId: entry.parentId,
+            name: entry.name,
+            type: entry.type,
+            size: Math.max(0, Math.round(entry.size || 0)),
+            owner: entry.owner,
+            starred: Boolean(entry.starred),
+            trashed: Boolean(entry.trashed),
+            source: entry.source || 'drive',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (entry.computerDevice) {
+            payload.computerDevice = entry.computerDevice.slice(0, 80);
+          }
+          batch.set(doc(db, 'users', uid, 'items', entry.id), payload);
+        });
+
+        if (idx === chunks.length - 1) {
+          batch.set(doc(db, 'users', uid, 'activities', actId), {
+            id: actId,
+            ownerId: uid,
+            action: newFolders.length > 0 ? 'Uploaded folder' : 'Uploaded file',
+            item: summaryText,
+            user: actorName,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        await batch.commit();
+      }
+
+      showToast(summaryText);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, itemsPath);
+    }
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const entries = Array.from(files).map((f) => ({ file: f, path: f.name }));
+    processFilesWithPaths(entries);
     if (e.target) e.target.value = '';
   };
 
-  const handleCreateFolder = () => {
-    const name = prompt('Folder name:', 'New Folder');
+  const handleFolderUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const entries = Array.from(files).map((f) => ({
+      file: f,
+      path: (f as { webkitRelativePath?: string }).webkitRelativePath || f.name
+    }));
+    processFilesWithPaths(entries);
+    if (e.target) e.target.value = '';
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setIsDragging(false);
+
+    const dataTransferItems = e.dataTransfer.items;
+    const entries: { file: File; path: string }[] = [];
+
+    if (
+      dataTransferItems &&
+      dataTransferItems.length > 0 &&
+      typeof (dataTransferItems[0] as unknown as { webkitGetAsEntry?: () => unknown }).webkitGetAsEntry === 'function'
+    ) {
+      const readEntriesBatch = (dirReader: { readEntries: (success: (results: unknown[]) => void, error: () => void) => void }): Promise<unknown[]> => {
+        return new Promise((resolve) => {
+          dirReader.readEntries(
+            (results: unknown[]) => resolve(results || []),
+            () => resolve([])
+          );
+        });
+      };
+
+      const readAllDirEntries = async (dirReader: { readEntries: (success: (results: unknown[]) => void, error: () => void) => void }): Promise<unknown[]> => {
+        let all: unknown[] = [];
+        let batch = await readEntriesBatch(dirReader);
+        while (batch.length > 0) {
+          all = all.concat(batch);
+          batch = await readEntriesBatch(dirReader);
+        }
+        return all;
+      };
+
+      const traverse = async (entry: unknown, currentPath: string): Promise<void> => {
+        if (!entry) return;
+        const entryObj = entry as {
+          isFile?: boolean;
+          isDirectory?: boolean;
+          name: string;
+          file: (success: (f: File) => void, error: () => void) => void;
+          createReader: () => { readEntries: (success: (results: unknown[]) => void, error: () => void) => void };
+        };
+        if (entryObj.isFile) {
+          await new Promise<void>((resolve) => {
+            entryObj.file(
+              (file: File) => {
+                entries.push({
+                  file,
+                  path: currentPath ? `${currentPath}/${file.name}` : file.name
+                });
+                resolve();
+              },
+              () => resolve()
+            );
+          });
+        } else if (entryObj.isDirectory) {
+          const dirReader = entryObj.createReader();
+          const children = await readAllDirEntries(dirReader);
+          const nextPath = currentPath ? `${currentPath}/${entryObj.name}` : entryObj.name;
+          for (const child of children) {
+            await traverse(child, nextPath);
+          }
+        }
+      };
+
+      const promises: Promise<void>[] = [];
+      for (let i = 0; i < dataTransferItems.length; i++) {
+        const item = dataTransferItems[i] as unknown as { webkitGetAsEntry?: () => unknown };
+        const entry = item.webkitGetAsEntry?.();
+        if (entry) {
+          promises.push(traverse(entry, ''));
+        }
+      }
+      await Promise.all(promises);
+    }
+
+    if (entries.length === 0 && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      Array.from(e.dataTransfer.files).forEach((file) => {
+        entries.push({
+          file,
+          path: (file as { webkitRelativePath?: string }).webkitRelativePath || file.name
+        });
+      });
+    }
+
+    if (entries.length > 0) {
+      processFilesWithPaths(entries);
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    if (!authSession) return;
+    const rawName = prompt('Folder name:', 'New Folder');
+    const name = rawName?.trim().slice(0, 255);
     if (!name) return;
 
-    const newFolder: DriveItem = {
-      id: 'f_' + Date.now(),
-      parentId: currentFolderId,
-      name,
-      type: 'folder',
-      updatedAt: new Date().toISOString(),
-      owner: 'Alex Driver'
-    };
-    setItems((prev) => [newFolder, ...prev]);
-    setActivities((prev) => [
-      {
-        id: 'act_' + Date.now(),
+    const uid = authSession.user.id;
+    const actorName = authSession.user.name.slice(0, 80) || 'Pengguna';
+    const folderId = makeDocId('f');
+    const actId = makeDocId('act');
+    const itemPath = `users/${uid}/items/${folderId}`;
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'users', uid, 'items', folderId), {
+        id: folderId,
+        ownerId: uid,
+        parentId: currentFolderId,
+        name,
+        type: 'folder',
+        size: 0,
+        owner: actorName,
+        starred: false,
+        trashed: false,
+        source: 'drive',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', uid, 'activities', actId), {
+        id: actId,
+        ownerId: uid,
         action: 'Created folder',
         item: name,
-        time: 'Baru saja',
-        user: 'Alex Driver'
-      },
-      ...prev
-    ]);
-    setNewMenuOpen(false);
-    showToast(`Created folder "${name}"`);
+        user: actorName,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setNewMenuOpen(false);
+      showToast(`Created folder "${name}"`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, itemPath);
+    }
   };
 
-  const handleToggleStar = (id: string, e: React.MouseEvent) => {
+  const handleToggleStar = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setItems((prev) =>
-      prev.map((it) => (it.id === id ? { ...it, starred: !it.starred } : it))
-    );
-  };
-
-  const handleTrashItem = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+    if (!authSession) return;
     const targetItem = items.find((it) => it.id === id);
-    if (targetItem) {
-      setActivities((prev) => [
-        {
-          id: 'act_' + Date.now(),
+    if (!targetItem) return;
+
+    const uid = authSession.user.id;
+    const itemPath = `users/${uid}/items/${id}`;
+    try {
+      await updateDoc(doc(db, 'users', uid, 'items', id), {
+        starred: !targetItem.starred,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, itemPath);
+    }
+  };
+
+  const handleTrashItem = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!authSession) return;
+    const uid = authSession.user.id;
+    const actorName = authSession.user.name.slice(0, 80) || 'Pengguna';
+    const targetItem = items.find((it) => it.id === id);
+    const itemPath = `users/${uid}/items/${id}`;
+
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', uid, 'items', id), {
+        trashed: true,
+        updatedAt: serverTimestamp(),
+      });
+      if (targetItem) {
+        const actId = makeDocId('act');
+        batch.set(doc(db, 'users', uid, 'activities', actId), {
+          id: actId,
+          ownerId: uid,
           action: 'Moved to trash',
-          item: targetItem.name,
-          time: 'Baru saja',
-          user: 'Alex Driver'
-        },
-        ...prev
-      ]);
+          item: targetItem.name.slice(0, 255),
+          user: actorName,
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      showToast('Moved to Trash');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, itemPath);
     }
-    setItems((prev) =>
-      prev.map((it) => (it.id === id ? { ...it, trashed: true } : it))
-    );
-    showToast('Moved to Trash');
   };
 
-  const handleRestoreItem = (id: string, e: React.MouseEvent) => {
+  const handleRestoreItem = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!authSession) return;
+    const uid = authSession.user.id;
+    const actorName = authSession.user.name.slice(0, 80) || 'Pengguna';
     const targetItem = items.find((it) => it.id === id);
-    if (targetItem) {
-      setActivities((prev) => [
-        {
-          id: 'act_' + Date.now(),
+    const itemPath = `users/${uid}/items/${id}`;
+
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', uid, 'items', id), {
+        trashed: false,
+        updatedAt: serverTimestamp(),
+      });
+      if (targetItem) {
+        const actId = makeDocId('act');
+        batch.set(doc(db, 'users', uid, 'activities', actId), {
+          id: actId,
+          ownerId: uid,
           action: 'Restored from trash',
-          item: targetItem.name,
-          time: 'Baru saja',
-          user: 'Alex Driver'
-        },
-        ...prev
-      ]);
+          item: targetItem.name.slice(0, 255),
+          user: actorName,
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      showToast('Restored file from Trash');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, itemPath);
     }
-    setItems((prev) =>
-      prev.map((it) => (it.id === id ? { ...it, trashed: false } : it))
-    );
-    showToast('Restored file from Trash');
   };
 
-  const handleDeletePermanent = (id: string, e: React.MouseEvent) => {
+  const handleDeletePermanent = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!authSession) return;
+    const uid = authSession.user.id;
+    const actorName = authSession.user.name.slice(0, 80) || 'Pengguna';
     const targetItem = items.find((it) => it.id === id);
-    if (targetItem) {
-      setActivities((prev) => [
-        {
-          id: 'act_' + Date.now(),
+    const itemPath = `users/${uid}/items/${id}`;
+
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'users', uid, 'items', id));
+      if (targetItem) {
+        const actId = makeDocId('act');
+        batch.set(doc(db, 'users', uid, 'activities', actId), {
+          id: actId,
+          ownerId: uid,
           action: 'Deleted permanently',
-          item: targetItem.name,
-          time: 'Baru saja',
-          user: 'Alex Driver'
-        },
-        ...prev
-      ]);
+          item: targetItem.name.slice(0, 255),
+          user: actorName,
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      deleteFileBlob(id);
+      localMediaUrlsRef.current.delete(id);
+      showToast('Deleted forever');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, itemPath);
     }
-    deleteFileBlob(id);
-    setItems((prev) => prev.filter((it) => it.id !== id));
-    showToast('Deleted forever');
   };
 
-  const handleEmptyTrash = () => {
+  const handleEmptyTrash = async () => {
+    if (!authSession) return;
     const trashed = items.filter((it) => it.trashed);
-    trashed.forEach((it) => deleteFileBlob(it.id));
-    setItems((prev) => prev.filter((it) => !it.trashed));
-    setActivities((prev) => [
-      {
-        id: 'act_' + Date.now(),
+    if (trashed.length === 0) return;
+
+    const uid = authSession.user.id;
+    const actorName = authSession.user.name.slice(0, 80) || 'Pengguna';
+    const itemsPath = `users/${uid}/items`;
+
+    try {
+      const batch = writeBatch(db);
+      trashed.forEach((it) => {
+        batch.delete(doc(db, 'users', uid, 'items', it.id));
+      });
+      const actId = makeDocId('act');
+      batch.set(doc(db, 'users', uid, 'activities', actId), {
+        id: actId,
+        ownerId: uid,
         action: 'Emptied trash',
         item: `${trashed.length} item(s)`,
-        time: 'Baru saja',
-        user: 'Alex Driver'
-      },
-      ...prev
-    ]);
-    showToast('Trash emptied');
+        user: actorName,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      trashed.forEach((it) => {
+        deleteFileBlob(it.id);
+        localMediaUrlsRef.current.delete(it.id);
+      });
+      showToast('Trash emptied');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, itemsPath);
+    }
   };
 
   const handleDownloadItem = (item: DriveItem) => {
@@ -634,30 +1224,69 @@ export default function Page() {
     setCurrentFolderId(newHistory[newHistory.length - 1].id);
   };
 
-  const handleAddCollaborator = (e: React.FormEvent) => {
+  const handleAddCollaborator = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCollabEmail.trim()) return;
-    const newCollab = {
-      id: 'collab_' + Date.now(),
-      email: newCollabEmail.trim(),
-      role: newCollabRole,
-      addedAt: new Date().toISOString()
-    };
-    setCollaborators((prev) => [...prev, newCollab]);
-    setNewCollabEmail('');
-    setShowInviteModal(false);
-    showToast(`Added ${newCollab.email} as ${newCollabRole}`);
+    if (!authSession) return;
+    const email = newCollabEmail.trim().slice(0, 254);
+    if (!email || email.length < 3) return;
+
+    const uid = authSession.user.id;
+    const collabId = makeDocId('collab');
+    const collabPath = `users/${uid}/collaborators/${collabId}`;
+
+    try {
+      await setDoc(doc(db, 'users', uid, 'collaborators', collabId), {
+        id: collabId,
+        ownerId: uid,
+        email,
+        role: newCollabRole,
+        createdAt: serverTimestamp(),
+      });
+      setNewCollabEmail('');
+      setShowInviteModal(false);
+      showToast(`Added ${email} as ${newCollabRole}`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, collabPath);
+    }
   };
 
-  const handleSendFeedback = (e: React.FormEvent) => {
+  const handleRemoveCollaborator = async (collabId: string, collabEmail: string) => {
+    if (!authSession) return;
+    const uid = authSession.user.id;
+    const collabPath = `users/${uid}/collaborators/${collabId}`;
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'collaborators', collabId));
+      showToast(`Revoked access for ${collabEmail}`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, collabPath);
+    }
+  };
+
+  const handleSendFeedback = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!feedbackText.trim()) return;
+    if (!authSession) return;
+    const message = feedbackText.trim().slice(0, 2000);
+    if (!message) return;
+
+    const uid = authSession.user.id;
+    const fbId = makeDocId('fb');
+    const fbPath = `users/${uid}/feedback/${fbId}`;
     setFeedbackSent(true);
-    setTimeout(() => {
+
+    try {
+      await setDoc(doc(db, 'users', uid, 'feedback', fbId), {
+        id: fbId,
+        ownerId: uid,
+        message,
+        createdAt: serverTimestamp(),
+      });
       setFeedbackText('');
+      showToast('Thank you! Feedback saved to Firebase.');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, fbPath);
+    } finally {
       setFeedbackSent(false);
-      showToast('Thank you! Feedback received.');
-    }, 1000);
+    }
   };
 
   const handleRunSecurityScan = () => {
@@ -704,13 +1333,178 @@ export default function Page() {
     }));
   }, [items]);
 
+  const totalUsedBytes = useMemo(() => {
+    return items.reduce((acc, it) => acc + (it.size || 0), 0);
+  }, [items]);
+
+  const maxStorageBytes = 1 * 1024 * 1024 * 1024;
+  const storageUsedPercent = Math.min(100, (totalUsedBytes / maxStorageBytes) * 100);
+
+  const handleVerificationRefresh = async () => {
+    if (!auth.currentUser) return;
+    await auth.currentUser.reload();
+    const refreshed = auth.currentUser;
+    setFirebaseUser(refreshed);
+    if (refreshed.emailVerified) {
+      const userPath = `users/${refreshed.uid}`;
+      try {
+        const userRef = doc(db, 'users', refreshed.uid);
+        let snap = await getDoc(userRef);
+        const fallbackRaw = (refreshed.displayName || refreshed.email?.split('@')[0] || 'Pengguna')
+          .trim()
+          .slice(0, 80);
+        const safeName = fallbackRaw.length >= 2 ? fallbackRaw : 'Pengguna';
+        const safeEmail = (refreshed.email || 'user@asterdrive.app').trim().slice(0, 254);
+        if (!snap.exists()) {
+          await setDoc(userRef, {
+            uid: refreshed.uid,
+            name: safeName,
+            email: safeEmail,
+            plan: 'Pro Plan Account',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          snap = await getDoc(userRef);
+        }
+        const data = snap.data() as { name?: string; email?: string; plan?: string } | undefined;
+        const resolvedName = data?.name || safeName;
+        setAuthSession({
+          token: refreshed.uid,
+          user: {
+            id: refreshed.uid,
+            name: resolvedName,
+            email: data?.email || safeEmail,
+            initials: computeInitials(resolvedName),
+            plan: data?.plan || 'Pro Plan Account',
+            createdAt: new Date().toISOString(),
+          },
+        });
+        setProfileNameDraft(resolvedName);
+        setAuthNotice(null);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, userPath);
+      }
+    }
+  };
+
+  const handleLogout = async () => {
+    setUserMenuOpen(false);
+    setProfileModalOpen(false);
+    setSettingsModalOpen(false);
+    setNewMenuOpen(false);
+    setFabOpen(false);
+    setNotificationsOpen(false);
+    setPreviewItem(null);
+    setShareItem(null);
+    setAuthNotice('Anda telah keluar dari AsterDrive.');
+
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore signOut errors
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    if (!authSession) return;
+    const trimmed = profileNameDraft.trim().slice(0, 80);
+    if (trimmed.length < 2) {
+      showToast('Nama tampilan minimal 2 karakter');
+      return;
+    }
+
+    const uid = authSession.user.id;
+    const userPath = `users/${uid}`;
+    setIsSavingProfile(true);
+    try {
+      await updateDoc(doc(db, 'users', uid), {
+        name: trimmed,
+        updatedAt: serverTimestamp(),
+      });
+      if (auth.currentUser) {
+        await updateProfile(auth.currentUser, { displayName: trimmed });
+      }
+      setAuthSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                name: trimmed,
+                initials: computeInitials(trimmed),
+              },
+            }
+          : null
+      );
+      setProfileNameDraft(trimmed);
+      setProfileModalOpen(false);
+      showToast('Profil berhasil diperbarui');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, userPath);
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen w-full bg-[#0c0e14] text-slate-100 flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-slate-800 border-t-orange-500 animate-spin" />
+      </div>
+    );
+  }
+
+  if (!authSession) {
+    return (
+      <AuthPortal
+        initialNotice={authNotice}
+        verificationUser={firebaseUser && !firebaseUser.emailVerified ? firebaseUser : null}
+        onVerificationRefresh={handleVerificationRefresh}
+      />
+    );
+  }
+
+  const currentUser = authSession.user;
+
   return (
-    <div className="w-full min-h-screen bg-[#0c0e14] text-slate-100 flex flex-col font-sans select-none antialiased">
-      {/* Hidden file input for uploads */}
+    <div
+      suppressHydrationWarning
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragCounterRef.current += 1;
+        if (e.dataTransfer.types && (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes('application/x-moz-file'))) {
+          setIsDragging(true);
+        }
+      }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        dragCounterRef.current -= 1;
+        if (dragCounterRef.current <= 0) {
+          dragCounterRef.current = 0;
+          setIsDragging(false);
+        }
+      }}
+      onDrop={handleDrop}
+      className="w-full min-h-screen bg-[#0c0e14] text-slate-100 flex flex-col font-sans select-none antialiased relative"
+    >
+      {/* Hidden file input for file uploads */}
       <input
         type="file"
         ref={fileInputRef}
         onChange={handleFileUpload}
+        multiple
+        className="hidden"
+      />
+
+      {/* Hidden folder input for folder uploads */}
+      <input
+        type="file"
+        ref={folderInputRef}
+        onChange={handleFolderUpload}
         multiple
         className="hidden"
       />
@@ -836,6 +1630,14 @@ export default function Page() {
                     <UploadCloud className="w-4 h-4 text-amber-400" />
                     <span>Upload files</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleFolderUploadClick}
+                    className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-slate-200 hover:bg-slate-800/70 hover:text-white"
+                  >
+                    <FolderUp className="w-4 h-4 text-blue-400" />
+                    <span>Upload folder</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -949,12 +1751,15 @@ export default function Page() {
             <div className="relative ml-0.5 sm:ml-1">
               <button
                 type="button"
-                onClick={() => setProfileModalOpen(true)}
+                onClick={() => {
+                  setProfileNameDraft(currentUser.name);
+                  setProfileModalOpen(true);
+                }}
                 className="w-7 h-7 rounded-full bg-gradient-to-tr from-orange-600 to-amber-500 p-[1.5px] focus:outline-none focus:ring-1 focus:ring-orange-400 shrink-0 hover:opacity-90 transition-opacity cursor-pointer"
                 title="Profile & Account Settings"
               >
                 <div className="w-full h-full rounded-full bg-[#121620] flex items-center justify-center text-[10px] font-bold text-orange-400">
-                  AD
+                  {currentUser.initials}
                 </div>
               </button>
             </div>
@@ -965,12 +1770,12 @@ export default function Page() {
                     <div className="flex items-center gap-2.5">
                       <div className="w-9 h-9 rounded-full bg-gradient-to-tr from-orange-500 to-amber-500 p-[1px] shrink-0">
                         <div className="w-full h-full rounded-full bg-[#121620] flex items-center justify-center text-xs font-bold text-orange-400">
-                          AD
+                          {currentUser.initials}
                         </div>
                       </div>
                       <div className="overflow-hidden">
-                        <div className="font-semibold text-slate-100 truncate">Alex Driver</div>
-                        <div className="text-[11px] text-slate-400 truncate">alex.driver@asterdrive.io</div>
+                        <div className="font-semibold text-slate-100 truncate">{currentUser.name}</div>
+                        <div className="text-[11px] text-slate-400 truncate">{currentUser.email}</div>
                       </div>
                     </div>
                   </div>
@@ -979,6 +1784,7 @@ export default function Page() {
                       type="button"
                       onClick={() => {
                         setUserMenuOpen(false);
+                        setProfileNameDraft(currentUser.name);
                         setProfileModalOpen(true);
                       }}
                       className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-slate-300 hover:bg-slate-800/60 hover:text-white"
@@ -1000,10 +1806,7 @@ export default function Page() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      setUserMenuOpen(false);
-                      showToast('Logged out of AsterDrive');
-                    }}
+                    onClick={handleLogout}
                     className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-rose-400 hover:bg-rose-500/10"
                   >
                     <LogOut className="w-4 h-4" />
@@ -1015,8 +1818,8 @@ export default function Page() {
             {/* 7. Text logout link at the far right */}
             <button
               type="button"
-              onClick={() => showToast('Logged out')}
-              className="hidden md:inline-flex text-[12px] font-normal text-slate-400 hover:text-slate-100 transition-colors ml-1 focus:outline-none focus:underline shrink-0"
+              onClick={handleLogout}
+              className="hidden md:inline-flex text-[12px] font-normal text-slate-400 hover:text-slate-100 transition-colors ml-1 focus:outline-none focus:underline shrink-0 cursor-pointer"
             >
               Log out
             </button>
@@ -1064,38 +1867,28 @@ export default function Page() {
       <div className="flex-1 flex pt-14">
         {/* SIDEBAR (Responsive drawer on mobile, fixed column on desktop) */}
         <aside
-          className={`fixed inset-y-0 left-0 z-40 w-60 bg-[#0c0e14] border-r border-[#1e2433] flex flex-col pt-16 pb-6 px-3 transition-transform duration-200 lg:static lg:translate-x-0 ${
+          className={`fixed top-14 bottom-0 left-0 z-40 w-64 bg-[#0c0e14] border-r border-[#1e2433] flex flex-col pt-3 pb-6 px-3.5 transition-transform duration-200 lg:static lg:translate-x-0 lg:pt-3 ${
             sidebarOpen ? 'translate-x-0' : '-translate-x-full'
           }`}
         >
-          {/* Mobile close button */}
-          <div className="lg:hidden flex items-center justify-between pb-3 mb-2 border-b border-[#1e2433]">
-            <span className="text-xs font-semibold uppercase text-slate-400 tracking-wider">Navigation</span>
-            <button
-              type="button"
-              onClick={() => setSidebarOpen(false)}
-              className="p-1 text-slate-400 hover:text-white"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          {/* Primary Navigation Links (Matching Screenshot 1) */}
-          <nav className="flex-1 space-y-1 text-xs">
+          {/* Primary Navigation Links (Matching Screenshot) */}
+          <nav className="flex-1 space-y-1 text-[13.5px]">
             <button
               type="button"
               onClick={() => {
                 setActiveTab('mydrive');
+                setCurrentFolderId('root');
+                setFolderHistory([{ id: 'root', name: 'My Drive' }]);
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'mydrive'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Home className={`w-4 h-4 ${activeTab === 'mydrive' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>My Drive</span>
+              <Home className={`w-5 h-5 shrink-0 ${activeTab === 'mydrive' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">My Drive</span>
             </button>
 
             {/* Sync Computers feature */}
@@ -1105,14 +1898,14 @@ export default function Page() {
                 setActiveTab('computers');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'computers'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Laptop className={`w-4 h-4 ${activeTab === 'computers' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Computers</span>
+              <Laptop className={`w-5 h-5 shrink-0 ${activeTab === 'computers' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Computers</span>
             </button>
 
             <button
@@ -1121,14 +1914,14 @@ export default function Page() {
                 setActiveTab('shared');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'shared'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Users className={`w-4 h-4 ${activeTab === 'shared' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Shared with me</span>
+              <Users className={`w-5 h-5 shrink-0 ${activeTab === 'shared' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Shared with me</span>
             </button>
 
             <button
@@ -1137,14 +1930,14 @@ export default function Page() {
                 setActiveTab('recent');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'recent'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Clock className={`w-4 h-4 ${activeTab === 'recent' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Recent</span>
+              <Clock className={`w-5 h-5 shrink-0 ${activeTab === 'recent' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Recent</span>
             </button>
 
             <button
@@ -1153,39 +1946,39 @@ export default function Page() {
                 setActiveTab('starred');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'starred'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Star className={`w-4 h-4 ${activeTab === 'starred' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Starred</span>
+              <Star className={`w-5 h-5 shrink-0 ${activeTab === 'starred' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Starred</span>
             </button>
 
             {/* Divider */}
             <div className="pt-4 pb-2">
               <div className="h-[1px] bg-[#1e2433] w-full" />
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-3 pt-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5a7698] px-4 pt-3">
                 Workspace
               </div>
             </div>
 
-            {/* Workspace section (Matching Screenshot 1) */}
+            {/* Workspace section */}
             <button
               type="button"
               onClick={() => {
                 setActiveTab('storage');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'storage'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <HardDrive className={`w-4 h-4 ${activeTab === 'storage' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Storage</span>
+              <HardDrive className={`w-5 h-5 shrink-0 ${activeTab === 'storage' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Storage</span>
             </button>
 
             <button
@@ -1194,14 +1987,14 @@ export default function Page() {
                 setActiveTab('activity');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'activity'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Activity className={`w-4 h-4 ${activeTab === 'activity' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Activity</span>
+              <Activity className={`w-5 h-5 shrink-0 ${activeTab === 'activity' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Activity</span>
             </button>
 
             <button
@@ -1210,14 +2003,14 @@ export default function Page() {
                 setActiveTab('people');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'people'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Users className={`w-4 h-4 ${activeTab === 'people' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>People</span>
+              <Users className={`w-5 h-5 shrink-0 ${activeTab === 'people' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">People</span>
             </button>
 
             <button
@@ -1226,14 +2019,14 @@ export default function Page() {
                 setActiveTab('trash');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'trash'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <Trash2 className={`w-4 h-4 ${activeTab === 'trash' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Trash</span>
+              <Trash2 className={`w-5 h-5 shrink-0 ${activeTab === 'trash' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Trash</span>
             </button>
 
             <button
@@ -1242,14 +2035,14 @@ export default function Page() {
                 setActiveTab('security');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'security'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <ShieldCheck className={`w-4 h-4 ${activeTab === 'security' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Security</span>
+              <ShieldCheck className={`w-5 h-5 shrink-0 ${activeTab === 'security' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Security</span>
             </button>
 
             <button
@@ -1258,14 +2051,14 @@ export default function Page() {
                 setActiveTab('feedback');
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors ${
+              className={`w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors ${
                 activeTab === 'feedback'
-                  ? 'bg-[#26150b] text-orange-500 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+                  ? 'bg-[#29170a] text-[#ff6a00] font-semibold'
+                  : 'text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70'
               }`}
             >
-              <MessageSquare className={`w-4 h-4 ${activeTab === 'feedback' ? 'text-orange-500' : 'text-slate-400'}`} />
-              <span>Feedback</span>
+              <MessageSquare className={`w-5 h-5 shrink-0 ${activeTab === 'feedback' ? 'text-[#ff6a00]' : 'text-[#749bc2]'}`} />
+              <span className="truncate">Feedback</span>
             </button>
 
             <button
@@ -1274,10 +2067,10 @@ export default function Page() {
                 setSettingsModalOpen(true);
                 setSidebarOpen(false);
               }}
-              className="w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition-colors text-slate-400 hover:text-slate-200 hover:bg-slate-900/60"
+              className="w-full flex items-center gap-4 px-4 py-2.5 rounded-2xl font-medium transition-colors text-[#749bc2] hover:text-[#a0c2e8] hover:bg-[#131926]/70"
             >
-              <Settings className="w-4 h-4 text-slate-400" />
-              <span>Settings</span>
+              <Settings className="w-5 h-5 text-[#749bc2] shrink-0" />
+              <span className="truncate">Settings</span>
             </button>
           </nav>
 
@@ -1293,7 +2086,7 @@ export default function Page() {
         {/* Backdrop for mobile drawer */}
         {sidebarOpen && (
           <div
-            className="fixed inset-0 z-30 bg-black/60 lg:hidden"
+            className="fixed inset-0 top-14 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
             onClick={() => setSidebarOpen(false)}
           />
         )}
@@ -1793,11 +2586,8 @@ export default function Page() {
                           </span>
                           <button
                             type="button"
-                            onClick={() => {
-                              setCollaborators((prev) => prev.filter((c) => c.id !== collab.id));
-                              showToast(`Revoked access for ${collab.email}`);
-                            }}
-                            className="text-xs text-rose-400 hover:text-rose-300 px-2 py-1"
+                            onClick={() => handleRemoveCollaborator(collab.id, collab.email)}
+                            className="text-xs text-rose-400 hover:text-rose-300 px-2 py-1 cursor-pointer"
                           >
                             Remove
                           </button>
@@ -2026,7 +2816,7 @@ export default function Page() {
                 <div className="relative group">
                   <div className="w-16 h-16 rounded-full bg-gradient-to-tr from-orange-600 to-amber-500 p-[2px]">
                     <div className="w-full h-full rounded-full bg-[#121620] flex items-center justify-center text-lg font-bold text-orange-400">
-                      AD
+                      {currentUser.initials}
                     </div>
                   </div>
                   <div className="absolute inset-0 bg-black/50 rounded-full opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity cursor-pointer">
@@ -2034,10 +2824,10 @@ export default function Page() {
                   </div>
                 </div>
                 <div>
-                  <h4 className="font-semibold text-base text-white">Alex Driver</h4>
-                  <p className="text-xs text-slate-400">alex.driver@asterdrive.io</p>
+                  <h4 className="font-semibold text-base text-white">{currentUser.name}</h4>
+                  <p className="text-xs text-slate-400">{currentUser.email}</p>
                   <span className="inline-block mt-1 text-[10px] bg-orange-500/20 text-orange-400 border border-orange-500/30 px-2 py-0.5 rounded font-medium">
-                    Pro Plan Account
+                    {currentUser.plan}
                   </span>
                 </div>
               </div>
@@ -2050,7 +2840,8 @@ export default function Page() {
                   </label>
                   <input
                     type="text"
-                    defaultValue="Alex Driver"
+                    value={profileNameDraft}
+                    onChange={(e) => setProfileNameDraft(e.target.value)}
                     className="w-full px-3 py-2 bg-[#0c0e14] border border-[#1e2433] rounded-lg text-xs text-slate-200 focus:outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500/40"
                   />
                 </div>
@@ -2061,7 +2852,7 @@ export default function Page() {
                   <input
                     type="email"
                     disabled
-                    defaultValue="alex.driver@asterdrive.io"
+                    value={currentUser.email}
                     className="w-full px-3 py-2 bg-[#0c0e14]/50 border border-[#1e2433] rounded-lg text-xs text-slate-400 cursor-not-allowed"
                   />
                 </div>
@@ -2071,11 +2862,16 @@ export default function Page() {
                   </label>
                   <div className="p-3 bg-[#0c0e14] border border-[#1e2433] rounded-lg space-y-1.5">
                     <div className="flex justify-between text-xs">
-                      <span className="text-slate-300">28.4 GB Used</span>
-                      <span className="text-slate-400">100 GB Total</span>
+                      <span className="text-slate-300">
+                        {totalUsedBytes === 0 ? '0 B' : formatFileSize(totalUsedBytes)} Used
+                      </span>
+                      <span className="text-slate-400">1 GB Total</span>
                     </div>
                     <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                      <div className="h-full bg-gradient-to-r from-orange-500 to-amber-500 w-[28.4%]" />
+                      <div
+                        className="h-full bg-gradient-to-r from-orange-500 to-amber-500 transition-all duration-300"
+                        style={{ width: `${storageUsedPercent}%` }}
+                      />
                     </div>
                   </div>
                 </div>
@@ -2086,11 +2882,8 @@ export default function Page() {
             <div className="px-6 py-3.5 bg-[#151924]/60 border-t border-[#1e2433] flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => {
-                  setProfileModalOpen(false);
-                  showToast('Logged out');
-                }}
-                className="text-xs text-rose-400 hover:text-rose-300 font-medium"
+                onClick={handleLogout}
+                className="text-xs text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
               >
                 Sign out
               </button>
@@ -2098,19 +2891,17 @@ export default function Page() {
                 <button
                   type="button"
                   onClick={() => setProfileModalOpen(false)}
-                  className="px-3 py-1.5 text-xs text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-md transition-colors"
+                  className="px-3 py-1.5 text-xs text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-md transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setProfileModalOpen(false);
-                    showToast('Profile updated');
-                  }}
-                  className="px-3.5 py-1.5 text-xs font-medium bg-orange-500 hover:bg-orange-600 text-white rounded-md shadow-sm transition-colors"
+                  disabled={isSavingProfile}
+                  onClick={handleSaveProfile}
+                  className="px-3.5 py-1.5 text-xs font-medium bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white rounded-md shadow-sm transition-colors cursor-pointer"
                 >
-                  Save changes
+                  {isSavingProfile ? 'Saving...' : 'Save changes'}
                 </button>
               </div>
             </div>
@@ -3038,11 +3829,105 @@ export default function Page() {
         </div>
       )}
 
-      {/* Floating toast message */}
+      {/* 
+        ===================================================================
+        FLOATING ACTION BUTTON (FAB +) - GOOGLE DRIVE STYLE
+        Pinned to bottom-right corner with speed-dial options
+        ===================================================================
+      */}
+      <div
+        ref={fabRef}
+        className="fixed bottom-6 right-6 z-40 sm:bottom-8 sm:right-8 flex flex-col items-end gap-2.5 select-none"
+      >
+        {fabOpen && (
+          <div className="flex flex-col items-end gap-2 mb-1 animate-in fade-in slide-in-from-bottom-2 duration-150">
+            <button
+              type="button"
+              onClick={() => {
+                setFabOpen(false);
+                handleCreateFolder();
+              }}
+              className="flex items-center gap-2.5 px-4 py-2.5 bg-[#121620] hover:bg-slate-800 border border-[#1e2433] rounded-full shadow-2xl text-slate-200 text-xs font-medium hover:text-white transition-all group"
+            >
+              <span className="font-medium">New folder</span>
+              <div className="w-7 h-7 rounded-full bg-orange-500/20 text-orange-400 flex items-center justify-center group-hover:bg-orange-500 group-hover:text-white transition-colors">
+                <FolderPlus className="w-3.5 h-3.5" />
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFabOpen(false);
+                handleUploadClick();
+              }}
+              className="flex items-center gap-2.5 px-4 py-2.5 bg-[#121620] hover:bg-slate-800 border border-[#1e2433] rounded-full shadow-2xl text-slate-200 text-xs font-medium hover:text-white transition-all group"
+            >
+              <span className="font-medium">Upload files</span>
+              <div className="w-7 h-7 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center group-hover:bg-amber-500 group-hover:text-white transition-colors">
+                <UploadCloud className="w-3.5 h-3.5" />
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFabOpen(false);
+                handleFolderUploadClick();
+              }}
+              className="flex items-center gap-2.5 px-4 py-2.5 bg-[#121620] hover:bg-slate-800 border border-[#1e2433] rounded-full shadow-2xl text-slate-200 text-xs font-medium hover:text-white transition-all group"
+            >
+              <span className="font-medium">Upload folder</span>
+              <div className="w-7 h-7 rounded-full bg-blue-500/20 text-blue-400 flex items-center justify-center group-hover:bg-blue-500 group-hover:text-white transition-colors">
+                <FolderUp className="w-3.5 h-3.5" />
+              </div>
+            </button>
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => setFabOpen(!fabOpen)}
+          className="w-14 h-14 rounded-full bg-gradient-to-tr from-orange-500 via-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 active:scale-95 text-white shadow-2xl shadow-orange-500/40 border border-orange-400/30 flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-orange-400 focus:ring-offset-2 focus:ring-offset-[#0c0e14] transition-all cursor-pointer"
+          aria-label={fabOpen ? 'Tutup menu pembuatan' : 'Buat folder atau unggah berkas baru'}
+          title={fabOpen ? 'Tutup' : 'Tambah Baru (+)'}
+        >
+          <Plus
+            className={`w-6 h-6 transition-transform duration-200 ${
+              fabOpen ? 'rotate-45' : 'rotate-0'
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* Floating toast notification (bottom-left to avoid FAB collision) */}
       {toastMessage && (
-        <div className="fixed bottom-4 right-4 z-50 bg-[#121620] border border-[#1e2433] text-slate-100 text-xs px-3.5 py-2.5 rounded-xl shadow-2xl flex items-center gap-2.5">
+        <div className="fixed bottom-6 left-6 z-50 sm:bottom-8 sm:left-8 bg-[#121620] border border-[#1e2433] text-slate-100 text-xs px-3.5 py-2.5 rounded-xl shadow-2xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toastMessage}</span>
+        </div>
+      )}
+
+      {/* 
+        ===================================================================
+        DRAG AND DROP OVERLAY:
+        Shows full-screen active dropzone with dashed accent borders
+        ===================================================================
+      */}
+      {isDragging && (
+        <div className="fixed inset-0 z-50 bg-[#0c0e14]/85 backdrop-blur-sm flex items-center justify-center p-6 sm:p-12 pointer-events-none select-none animate-in fade-in duration-150">
+          <div className="w-full max-w-2xl h-96 border-2 border-dashed border-orange-500/80 bg-orange-500/5 rounded-3xl flex flex-col items-center justify-center p-8 text-center shadow-2xl shadow-orange-500/10">
+            <div className="w-20 h-20 rounded-full bg-gradient-to-tr from-orange-500/20 to-amber-500/20 text-orange-400 flex items-center justify-center mb-5 animate-bounce">
+              <UploadCloud className="w-10 h-10" />
+            </div>
+            <h2 className="text-xl sm:text-2xl font-bold text-white mb-2">
+              Lepaskan berkas atau folder di sini
+            </h2>
+            <p className="text-sm text-slate-400 max-w-md">
+              Unggah berkas dan folder lengkap langsung ke {activeTab === 'computers' ? 'Computers' : folderHistory[folderHistory.length - 1]?.name || 'My Drive'}. Struktur folder dan subfolder akan dipertahankan otomatis.
+            </p>
+            <div className="mt-6 flex items-center gap-2 text-xs text-orange-400 font-medium bg-orange-500/10 px-4 py-2 rounded-full border border-orange-500/20">
+              <FolderUp className="w-4 h-4" />
+              <span>Mendukung upload folder bersarang dan banyak berkas sekaligus</span>
+            </div>
+          </div>
         </div>
       )}
     </div>

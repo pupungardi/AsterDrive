@@ -1,0 +1,227 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'plan', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'plan', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 80
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.plan is string
+        && data.plan.size() >= 1
+        && data.plan.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveItem(data, userId, itemId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'parentId', 'name', 'type', 'size',
+          'owner', 'starred', 'trashed', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'parentId', 'name', 'type', 'size',
+          'owner', 'starred', 'trashed', 'source', 'computerDevice', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == itemId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.parentId is string
+        && isValidId(data.parentId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 255
+        && data.type in ['folder', 'document', 'image', 'video', 'spreadsheet', 'archive']
+        && data.size is int
+        && data.size >= 0
+        && data.owner is string
+        && data.owner.size() >= 1
+        && data.owner.size() <= 80
+        && data.starred is bool
+        && data.trashed is bool
+        && data.source in ['drive', 'computer']
+        && (!('computerDevice' in data) || (data.computerDevice is string && data.computerDevice.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data, userId, activityId) {
+      return data.keys().hasAll(['id', 'ownerId', 'action', 'item', 'user', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'action', 'item', 'user', 'createdAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == activityId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.action is string
+        && data.action.size() >= 1
+        && data.action.size() <= 80
+        && data.item is string
+        && data.item.size() >= 1
+        && data.item.size() <= 255
+        && data.user is string
+        && data.user.size() >= 1
+        && data.user.size() <= 80
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCollaborator(data, userId, collabId) {
+      return data.keys().hasAll(['id', 'ownerId', 'email', 'role', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'email', 'role', 'createdAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == collabId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.role in ['Viewer', 'Editor']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFeedbackEntry(data, userId, feedbackId) {
+      return data.keys().hasAll(['id', 'ownerId', 'message', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'message', 'createdAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == feedbackId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.message is string
+        && data.message.size() >= 1
+        && data.message.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().plan == existing().plan
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow get: if isValidId(userId) && isValidId(itemId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidDriveItem(incoming(), userId, itemId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidDriveItem(incoming(), userId, itemId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['starred', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'parentId', 'owner', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(itemId) && isOwner(userId);
+      }
+
+      match /activities/{activityId} {
+        allow get: if isValidId(userId) && isValidId(activityId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(activityId)
+          && isOwner(userId)
+          && isValidActivityLog(incoming(), userId, activityId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /collaborators/{collabId} {
+        allow get: if isValidId(userId) && isValidId(collabId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(collabId)
+          && isOwner(userId)
+          && isValidCollaborator(incoming(), userId, collabId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(collabId) && isOwner(userId);
+      }
+
+      match /feedback/{feedbackId} {
+        allow get: if isValidId(userId) && isValidId(feedbackId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(feedbackId)
+          && isOwner(userId)
+          && isValidFeedbackEntry(incoming(), userId, feedbackId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Sign In",
+  "description": "Account sign-in portal for Kestrel workspaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
